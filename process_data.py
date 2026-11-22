@@ -1,15 +1,19 @@
+import mne
 import time
 import pickle
 import numpy as np
 from joblib import Parallel, delayed
 from scipy.signal import resample_poly
-from moabb.datasets import BNCI2014_001
+from moabb.datasets import Dreyer2023A
 
 # Cross-file import for the parallel worker function
 from processing import process_subject, emg_weights, eog_weights
+from AWCCR import AWCCR
+from CCA import CCA
+from ICA import MNE_ICA
 
 if __name__ == '__main__':
-    SEED = 1
+    SEED = 42
     np.random.seed(SEED)
 
     eeg_epochs = np.load('./EEGdenoiseNet/data/EEG_all_epochs.npy')
@@ -22,12 +26,17 @@ if __name__ == '__main__':
     print(f'EMG epochs shape: {emg_epochs.shape}')
     print(f'EOG epochs shape: {eog_epochs.shape}')
 
-    dataset = BNCI2014_001()  # 2014_001 = IV-2a; 2014_004 = IV-2b
-    data = dataset.get_data()
-    channels = data[1]['0train']['0'].pick('eeg').ch_names
+    # Necessary to change the data folder for the one inside the project
+    mne.set_config(key='MNE_DATASETS_DREYER2023A_PATH', value='EEG_DATA')
+
+    dataset = Dreyer2023A()
+    data = dataset.get_data(subjects=[x + 1 for x in range(10)])
+    channels = data[1]['0']['0R1acquisition'].pick('eeg').ch_names
 
     emg_w = emg_weights(channels)
     eog_w = eog_weights(channels)
+
+    techs = {'CCA':CCA(), 'AWCCR':AWCCR(), 'MNE_ICA':MNE_ICA()}
 
     start_time = time.time()
 
@@ -44,7 +53,7 @@ if __name__ == '__main__':
 
     # Execute in parallel
     results_list = Parallel(n_jobs=-1, backend='loky')(
-        delayed(process_subject)(subj, data[subj], emg_epochs, eog_epochs, emg_w, eog_w)
+        delayed(process_subject)(subj, data[subj], emg_epochs, eog_epochs, emg_w, eog_w, techs)
         for subj in subjects_to_process
     )
 
@@ -53,8 +62,7 @@ if __name__ == '__main__':
         resultados[subj] = subj_results
 
     try:
-        # 1-(3,3), 2-(2.5, 3), 3-(2, 3), 4-(3, 2.5), 5-(3, 2), 6-(2.5,2.5), 7-(2.5,2), 8-(2, 2.5), 9-(2.5, 2.5)
-        with open(f'resultados_{SEED}_4.pkl', 'wb') as f:
+        with open(f'resultados_{SEED}.pkl', 'wb') as f:
             pickle.dump(resultados, f)
     except Exception as e:
         print(f"Error saving the results: {e}")

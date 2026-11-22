@@ -1,23 +1,33 @@
 import time
-import tracemalloc
 import numpy as np
 import mne
 
-from AWCCR import AWCCR
-from CCA import CCA
-from ICA import MNE_ICA
 from metrics import temporal_rrmse, spectral_rrmse
+from utils import get_features, classifier_validation
+from sklearn.svm import SVC
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 
 def emg_weights(channels):
     # 1. Define the initial relative spatial decay weights
     weight_map = {
-        'Fz': 1.0,
-        'FC3': 0.75, 'FC4': 0.75,
-        'FC1': 0.60, 'FC2': 0.60,
-        'FCz': 0.50,
-        'C5': 0.25, 'C3': 0.25, 'C1': 0.25, 'Cz': 0.25, 'C2': 0.25, 'C4': 0.25, 'C6': 0.25,
-        'CP3': 0.10, 'CP1': 0.10, 'CPz': 0.10, 'CP2': 0.10, 'CP4': 0.10,
-        'P1': 0.05,  'Pz': 0.05,  'P2': 0.05,  'POz': 0.05
+        # Frontal row (Closest to Fp area)
+        'Fz': 0.4729,
+        'F3': 0.3837, 'F4': 0.3837,
+
+        # Fronto-central row
+        'FC5': 0.3152, 'FC6': 0.3152,
+        'FC3': 0.3330, 'FC4': 0.3330,
+        'FC1': 0.3358, 'FC2': 0.3358,
+        'FCz': 0.3252,
+
+        # Central motor-strip row
+        'C5': 0.1912, 'C3': 0.2078, 'C1': 0.2194, 'Cz': 0.2236, 'C2': 0.2194, 'C4': 0.2078, 'C6': 0.1912,
+
+        # Centro-parietal row
+        'CP5': 0.1205, 'CP3': 0.1369, 'CP1': 0.1450, 'CPz': 0.1538, 'CP2': 0.1450, 'CP4': 0.1369, 'CP6': 0.1205,
+
+        # Parietal row (Lowest influence zone)
+        'P3': 0.1128, 'Pz': 0.1057, 'P4': 0.1128
     }
 
     # 2. Construct the raw weight vector (w)
@@ -34,22 +44,31 @@ def emg_weights(channels):
 def eog_weights(channels):
     # 1. Define the initial relative spatial decay weights
     weight_map = {
-        # Anterior-most channel in IV-2a (Scaled down from 1.0)
-        'Fz': 0.70,
+        # Frontal row (Directly adjacent to the ocular dipole)
+        'Fz': 0.6223,
+        'F3': 0.5452, 'F4': 0.5452,
 
-        # Fronto-central row
-        'FC3': 0.53, 'FC4': 0.53,
-        'FC1': 0.42, 'FC2': 0.42,
-        'FCz': 0.35,
+        # Fronto-central row (High residual EOG contamination)
+        'FC1': 0.5010, 'FC2': 0.5010,
+        'FC3': 0.4984, 'FC4': 0.4984,
+        'FCz': 0.4909,
+        'FC5': 0.4813, 'FC6': 0.4813,
 
-        # Central motor-strip row
-        'C5': 0.18, 'C3': 0.18, 'C1': 0.18, 'Cz': 0.18, 'C2': 0.18, 'C4': 0.18, 'C6': 0.18,
+        # Central motor-strip row (Still heavily influenced by volume conduction)
+        'Cz': 0.3873,
+        'C1': 0.3827, 'C2': 0.3827,
+        'C3': 0.3697, 'C4': 0.3697,
+        'C5': 0.3507, 'C6': 0.3507,
 
         # Centro-parietal row
-        'CP3': 0.07, 'CP1': 0.07, 'CPz': 0.07, 'CP2': 0.07, 'CP4': 0.07,
+        'CPz': 0.3055,
+        'CP1': 0.2944, 'CP2': 0.2944,
+        'CP3': 0.2838, 'CP4': 0.2838,
+        'CP5': 0.2618, 'CP6': 0.2618,
 
-        # Parietal / Parieto-occipital row (Minimal EOG influence)
-        'P1': 0.04,  'Pz': 0.04,  'P2': 0.04,  'POz': 0.04
+        # Parietal row (Significantly higher baseline than EMG)
+        'P3': 0.2511, 'P4': 0.2511,
+        'Pz': 0.2410
     }
 
     # 2. Construct the raw weight vector (w)
@@ -63,7 +82,35 @@ def eog_weights(channels):
 
     return eog_w
 
-def add_noise(raw_signal, emg_segments, emg_weights, eog_segments, eog_weights, n_noises, target_SNR=-7, fs=250, min_spacing_sec=1.0):
+def add_noise(noise_signal,artifact_noise, artifact_weights, onset, noise_len, target_SNR):
+    # Apply spatial topography weights
+    w_noise = artifact_noise.reshape(-1,1) @ artifact_weights.T
+
+    # Define the 2-second target window in the raw signal
+    idx_range = slice(onset, onset + noise_len)
+    target_interval = noise_signal[:, idx_range]
+
+    # Local Zero-Mean enforcement to prevent DC inflation
+    target_ac = target_interval - np.mean(target_interval, axis=-1, keepdims=True)
+    noise_ac = w_noise - np.mean(w_noise, axis=-1, keepdims=True)
+
+    # True AC RMS Calculation
+    rms_signal = np.sqrt(np.mean(target_ac**2))
+    rms_noise = np.sqrt(np.mean(noise_ac**2))
+
+    # Protect against division by zero (e.g., pure silence array)
+    if rms_noise == 0:
+        k = 0
+    else:
+        # SNR Scaling (Base 20 for amplitude)
+        k = (rms_signal / rms_noise) * 10**(-target_SNR / 20.0)
+
+    # Inject the scaled noise
+    w_noise *= k
+    noise_signal[:, idx_range] += w_noise.T
+    return noise_signal
+
+def contamination(raw_signal, emg_segments, emg_weights, eog_segments, eog_weights, n_noises, target_SNR=-7, fs=250, min_spacing_sec=1.0):
     """
     Contaminates a continuous EEG signal with a fixed number of weighted EMG/EOG noise bursts.
 
@@ -90,143 +137,104 @@ def add_noise(raw_signal, emg_segments, emg_weights, eog_segments, eog_weights, 
     # 2. Generate exactly `n_noises` non-overlapping onsets
     # We pick random positions within the "free space", sort them, and add the footprint offsets
     random_free_spaces = np.sort(np.random.randint(0, M + 1, n_noises))
-    onsets = random_free_spaces + np.arange(n_noises) * L
+    onsets_emg = random_free_spaces + np.arange(n_noises) * L
 
-    # print(f"Injecting exactly {n_noises} noise bursts into the continuous signal...")
+    random_free_spaces = np.sort(np.random.randint(0, M + 1, n_noises))
+    onsets_eog = random_free_spaces + np.arange(n_noises) * L
 
     # 3. Inject noise at each onset using spatial weights
     artifact_mask = np.zeros(n_samples, dtype=int)
 
-    for onset in onsets:
-        # Randomly select a 2-second noise segment
+    for onset_idx in np.arange(n_noises):
         emg_noise = emg_segments[np.random.randint(0, len(emg_segments))]
         eog_noise = eog_segments[np.random.randint(0, len(eog_segments))]
 
-        # Apply spatial topography weights
-        noise_emg = emg_weights @ emg_noise.reshape(1, -1)
-        noise_eog = eog_weights @ eog_noise.reshape(1, -1)
-
-        w_noise = noise_emg + noise_eog
-
-        # Define the 2-second target window in the raw signal
-        idx_range = slice(onset, onset + noise_len)
-        target_interval = noisy_signal[:, idx_range]
-
-        # Local Zero-Mean enforcement to prevent DC inflation
-        target_ac = target_interval - np.mean(target_interval, axis=-1, keepdims=True)
-        noise_ac = w_noise - np.mean(w_noise, axis=-1, keepdims=True)
-
-        # True AC RMS Calculation
-        rms_signal = np.sqrt(np.mean(target_ac**2))
-        rms_noise = np.sqrt(np.mean(noise_ac**2))
-
-        # Protect against division by zero (e.g., pure silence array)
-        if rms_noise == 0:
-            k = 0
-        else:
-            # SNR Scaling (Base 20 for amplitude)
-            k = (rms_signal / rms_noise) * 10**(-target_SNR / 20.0)
-
-        # # RMS Calculation (Amplitude scaling)
-        # rms_signal = np.sqrt(np.mean(target_interval**2))
-        # rms_noise = np.sqrt(np.mean(w_noise**2))
-        #
-        # # SNR Scaling (Base 20 for amplitude)
-        # k = (rms_signal / rms_noise) * 10**(-target_SNR / 20.0)
-
-
-        # Inject the scaled noise
-        w_noise *= k
-        noisy_signal[:, idx_range] += w_noise
+        noisy_signal = add_noise(noisy_signal, emg_noise, emg_weights, onsets_emg[onset_idx], noise_len, target_SNR)
+        noisy_signal = add_noise(noisy_signal, eog_noise, eog_weights, onsets_eog[onset_idx], noise_len, target_SNR)
 
         # Mark ground truth (1 = contaminated)
+        onset = onsets_emg[onset_idx]
+        idx_range = slice(onset, onset + noise_len)
+        artifact_mask[idx_range] = 1
+
+        onset = onsets_eog[onset_idx]
+        idx_range = slice(onset, onset + noise_len)
         artifact_mask[idx_range] = 1
 
     return noisy_signal, artifact_mask
 
-
-
-def process_subject(subj, subj_data, emg_epochs, eog_epochs, emg_w, eog_w):
+def process_subject(subj, subj_data, emg_epochs, eog_epochs, emg_w, eog_w, tech_dict):
     mne.set_log_level(verbose='WARNING')
     print(f'Processing subject {subj} data')
     subj_results = {}
     options = np.arange(eog_epochs.shape[0])
 
-    for dataset in subj_data.keys():
-        for session in subj_data[dataset].keys():
-            choice = np.random.choice(options, 24, replace=False)
-            real_session = int(session) if 'train' in dataset else int(session) + 6
+    for tech_name, tech in tech_dict.items():
+        subj_results[tech_name] = {}
+        for snr in range(-7, 3):
+            train_data = np.zeros((1, 55))
+            test_data = np.zeros((1, 55))
+            subj_results[tech_name][f'{snr}dB'] = {'Time':{},'Temporal':{},'Spectral':{}}
+            for run in subj_data['0'].keys():
+                choice = np.random.choice(options, 24, replace=False)
+                session = 'Session '+run[2]
 
-            subj_results[real_session] = {
-                algo: {'Time': {}, 'RAM': {}, 'Temporal': {}, 'Spectral': {}, 'Spectral_mu': {}, 'Spectral_beta': {}}
-                for algo in ['AWCCR', 'CCA', 'ICA']
-            }
+                orig_mne = subj_data['0'][run].pick('eeg').resample(256)
+                orig_sig = orig_mne.get_data()
+                f_sample = orig_mne.info['sfreq']
+                events, event_id = mne.events_from_annotations(orig_mne)
 
-            orig_mne = subj_data[dataset][session].pick('eeg').resample(256)
-            orig_sig = orig_mne.get_data()
-            f_sample = orig_mne.info['sfreq']
+                emg_noise = emg_epochs[choice]
+                eog_noise = eog_epochs[choice]
 
-            emg_noise = emg_epochs[choice]
-            eog_noise = eog_epochs[choice]
-
-            for snr in range(-7, 3):
-                noise_sig, _ = add_noise(orig_sig, emg_noise, emg_w, eog_noise, eog_w, n_noises=24, target_SNR=snr, fs=f_sample)
+                noise_sig, _ = contamination(orig_sig, emg_noise, emg_w, eog_noise, eog_w, n_noises=24, target_SNR=snr,
+                                             fs=f_sample)
                 noise_mne = mne.io.RawArray(noise_sig, orig_mne.info).resample(256)
 
-                # --- AWCCR ---
-                tracemalloc.start()
                 start = time.time()
-                # Ensure AWCCR() is available in this file's scope
-                awccr_sig = AWCCR().fit_transform(noise_mne)
-                subj_results[real_session]['AWCCR']['Time'][f'{snr}dB'] = time.time() - start
-                _, peak = tracemalloc.get_traced_memory()
-                tracemalloc.stop()
+                tech_sig = tech.fit_transform(noise_mne)
+                subj_results[tech_name][f'{snr}dB']['Time'][session] = time.time() - start
+                subj_results[tech_name][f'{snr}dB']['Temporal'][session] = temporal_rrmse(orig_sig, tech_sig)
+                subj_results[tech_name][f'{snr}dB']['Spectral'][session] = spectral_rrmse(orig_sig, tech_sig,
+                                                                                             fs=f_sample)
 
-                subj_results[real_session]['AWCCR']['RAM'][f'{snr}dB'] = peak / (1024 ** 2)
-                subj_results[real_session]['AWCCR']['Temporal'][f'{snr}dB'] = temporal_rrmse(orig_sig, awccr_sig)
-                subj_results[real_session]['AWCCR']['Spectral'][f'{snr}dB'] = spectral_rrmse(orig_sig, awccr_sig, fs=f_sample)
-                subj_results[real_session]['AWCCR']['Spectral_mu'][f'{snr}dB'] = spectral_rrmse(orig_sig, awccr_sig,
-                                                                                             fs=f_sample, f_band=[8,12])
-                subj_results[real_session]['AWCCR']['Spectral_beta'][f'{snr}dB'] = spectral_rrmse(orig_sig, awccr_sig,
-                                                                                                fs=f_sample,
-                                                                                                f_band=[13, 30])
+                # Filtering
+                tech_mne = mne.io.RawArray(tech_sig, orig_mne.info)
+                tech_mne.filter(l_freq=4, h_freq=40) # Temporal filter
+                tech_mne.set_eeg_reference() # Spatial filter
 
-                # --- CCA ---
-                tracemalloc.start()
-                start = time.time()
-                cca = CCA()
-                cca_sig = cca.fit_transform(noise_mne)
-                subj_results[real_session]['CCA']['Time'][f'{snr}dB'] = time.time() - start
-                _, peak = tracemalloc.get_traced_memory()
-                tracemalloc.stop()
+                # Segmentation
+                tech_epoched = mne.Epochs(tech_mne,
+                                          events=events,
+                                          event_id=event_id,
+                                          tmin=-0.5,      # 500 ms antes do evento
+                                          tmax=5,       # 5 s após o evento
+                                          baseline=(-0.5, 0.0),  # correção de linha de base
+                                          preload=True,
+                                        )
 
-                subj_results[real_session]['CCA']['RAM'][f'{snr}dB'] = peak / (1024 ** 2)
-                subj_results[real_session]['CCA']['Temporal'][f'{snr}dB'] = temporal_rrmse(orig_sig, cca_sig)
-                subj_results[real_session]['CCA']['Spectral'][f'{snr}dB'] = spectral_rrmse(orig_sig, cca_sig, fs=f_sample)
-                subj_results[real_session]['CCA']['Spectral_mu'][f'{snr}dB'] = spectral_rrmse(orig_sig, cca_sig,
-                                                                                                fs=f_sample,
-                                                                                                f_band=[8, 12])
-                subj_results[real_session]['CCA']['Spectral_beta'][f'{snr}dB'] = spectral_rrmse(orig_sig, cca_sig,
-                                                                                                  fs=f_sample,
-                                                                                                  f_band=[13, 30])
+                # tech_epoched = tech_epoched.get_data() # Conversion to Numpy
 
-                # --- ICA ---
-                tracemalloc.start()
-                start = time.time()
-                mne_ica = MNE_ICA()
-                ica_sig = mne_ica.fit_transform(noise_mne)
-                subj_results[real_session]['ICA']['Time'][f'{snr}dB'] = time.time() - start
-                _, peak = tracemalloc.get_traced_memory()
-                tracemalloc.stop()
+                # Feature extraction
+                features_run = get_features(tech_epoched)
 
-                subj_results[real_session]['ICA']['RAM'][f'{snr}dB'] = peak / (1024 ** 2)
-                subj_results[real_session]['ICA']['Temporal'][f'{snr}dB'] = temporal_rrmse(orig_sig, ica_sig)
-                subj_results[real_session]['ICA']['Spectral'][f'{snr}dB'] = spectral_rrmse(orig_sig, ica_sig, fs=f_sample)
-                subj_results[real_session]['ICA']['Spectral_mu'][f'{snr}dB'] = spectral_rrmse(orig_sig, ica_sig,
-                                                                                                fs=f_sample,
-                                                                                                f_band=[8, 12])
-                subj_results[real_session]['ICA']['Spectral_beta'][f'{snr}dB'] = spectral_rrmse(orig_sig, ica_sig,
-                                                                                                  fs=f_sample,
-                                                                                                  f_band=[13, 30])
+                if 'acquisition' in run.lower():
+                    train_data = np.concatenate([train_data, features_run], axis=0)
+                else:
+                    test_data = np.concatenate([test_data, features_run], axis=0)
+
+            # Splitting data and label
+            X = train_data[:, :-1]
+            y = train_data[:, -1]
+
+            # Classifier
+            svm = SVC()
+            lda = LinearDiscriminantAnalysis()
+
+            svm.fit(X, y)
+            lda.fit(X, y)
+
+            subj_results[tech_name][f'{snr}dB']['SVM'] = classifier_validation(svm, test_data)
+            subj_results[tech_name][f'{snr}dB']['LDA'] = classifier_validation(lda, test_data)
 
     return subj, subj_results

@@ -1,5 +1,6 @@
 import numpy as np
 from scipy.signal import welch
+from sklearn.metrics import accuracy_score, recall_score, precision_score
 
 def temporal_rrmse(clean_signal, recon_signal):
     """
@@ -65,3 +66,11 @@ def spectral_rrmse(clean_signal, recon_signal, fs=250, f_band=[0.5, 100]):
         return np.inf
 
     return rms_error_asd / rms_clean_asd
+
+def classifier_metrics(classifier, X_test, y_test):
+    y_pred = classifier.predict(X_test)
+    acc = accuracy_score(y_test, y_pred)
+    recall = recall_score(y_test, y_pred)
+    precision = precision_score(y_test, y_pred, zero_division=0)
+
+    return acc, recall, precision
