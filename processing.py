@@ -3,7 +3,7 @@ import numpy as np
 import mne
 
 from metrics import temporal_rrmse, spectral_rrmse
-from utils import get_features, classifier_validation
+from ML import get_features, classifier_validation
 from sklearn.svm import SVC
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 
@@ -48,7 +48,7 @@ def eog_weights(channels):
         'Fz': 0.6223,
         'F3': 0.5452, 'F4': 0.5452,
 
-        # Fronto-central row (High residual EOG contamination)
+        # Frontal-central row (High residual EOG contamination)
         'FC1': 0.5010, 'FC2': 0.5010,
         'FC3': 0.4984, 'FC4': 0.4984,
         'FCz': 0.4909,
@@ -124,25 +124,24 @@ def contamination(raw_signal, emg_segments, emg_weights, eog_segments, eog_weigh
     noise_len = int(2.0 * fs) # 2 seconds = 500 samples at 250Hz
     min_spacing_samples = int(min_spacing_sec * fs) # 1 second = 250 samples
 
-    # L is the total footprint of a single artifact (noise + mandatory gap)
+    # L is the total footprint of a single artifact (noise + gap)
     L = noise_len + min_spacing_samples
 
-    # 1. Timeline Validation
+    # Timeline Validation
     # Calculate M: the total remaining "free" samples if we packed all noises tightly together
     M = n_samples - (n_noises * L)
 
     if M < 0:
         raise ValueError(f"Cannot fit {n_noises} noises with {min_spacing_sec}s spacing into a signal of {n_samples} samples.")
 
-    # 2. Generate exactly `n_noises` non-overlapping onsets
-    # We pick random positions within the "free space", sort them, and add the footprint offsets
+    # Generate exactly `n_noises` non-overlapping onsets
     random_free_spaces = np.sort(np.random.randint(0, M + 1, n_noises))
     onsets_emg = random_free_spaces + np.arange(n_noises) * L
 
     random_free_spaces = np.sort(np.random.randint(0, M + 1, n_noises))
     onsets_eog = random_free_spaces + np.arange(n_noises) * L
 
-    # 3. Inject noise at each onset using spatial weights
+    # Inject noise at each onset using spatial weights
     artifact_mask = np.zeros(n_samples, dtype=int)
 
     for onset_idx in np.arange(n_noises):
@@ -165,6 +164,7 @@ def contamination(raw_signal, emg_segments, emg_weights, eog_segments, eog_weigh
 
 def process_subject(subj, subj_data, emg_epochs, eog_epochs, emg_w, eog_w, tech_dict):
     mne.set_log_level(verbose='WARNING')
+    montage = mne.channels.make_standard_montage('biosemi64')
     print(f'Processing subject {subj} data')
     subj_results = {}
     options = np.arange(eog_epochs.shape[0])
@@ -180,6 +180,7 @@ def process_subject(subj, subj_data, emg_epochs, eog_epochs, emg_w, eog_w, tech_
                 session = 'Session '+run[2]
 
                 orig_mne = subj_data['0'][run].pick('eeg').resample(256)
+                orig_mne.info.set_montage(montage)
                 orig_sig = orig_mne.get_data()
                 f_sample = orig_mne.info['sfreq']
                 events, event_id = mne.events_from_annotations(orig_mne)
@@ -212,8 +213,6 @@ def process_subject(subj, subj_data, emg_epochs, eog_epochs, emg_w, eog_w, tech_
                                           baseline=(-0.5, 0.0),  # correção de linha de base
                                           preload=True,
                                         )
-
-                # tech_epoched = tech_epoched.get_data() # Conversion to Numpy
 
                 # Feature extraction
                 features_run = get_features(tech_epoched)

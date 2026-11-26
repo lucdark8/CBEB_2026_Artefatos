@@ -11,6 +11,7 @@ from processing import process_subject, emg_weights, eog_weights
 from AWCCR import AWCCR
 from CCA import CCA
 from ICA import MNE_ICA
+from Filtering import Temporal
 
 if __name__ == '__main__':
     SEED = 42
@@ -36,7 +37,7 @@ if __name__ == '__main__':
     emg_w = emg_weights(channels)
     eog_w = eog_weights(channels)
 
-    techs = {'CCA':CCA(), 'AWCCR':AWCCR(), 'MNE_ICA':MNE_ICA()}
+    techs = {'CCA':CCA(), 'AWCCR':AWCCR(), 'MNE_ICA':MNE_ICA(), 'None': Temporal()}
 
     start_time = time.time()
 
